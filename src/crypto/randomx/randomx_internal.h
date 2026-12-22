@@ -481,6 +481,12 @@ static inline int is_zero_or_power_of_2(uint32_t x) {
 
 void rx_init_cache_internal(rx_cache *cache, const void *key, size_t key_size);
 void rx_init_dataset_internal(rx_dataset *ds, rx_cache *cache, uint32_t start_item, uint32_t count, int num_threads, int num_physical_cores);
+int rx_try_load_dataset_cache(rx_dataset *ds, const uint8_t *seed, size_t seed_len,
+                              uint32_t start_item, uint32_t count);
+int rx_save_dataset_cache(rx_dataset *ds, const uint8_t *seed, size_t seed_len,
+                          uint32_t start_item, uint32_t count);
+size_t rx_prune_dataset_caches(const uint8_t *keep_seed, size_t keep_seed_len, size_t max_files);
+void rx_cleanup_old_dataset_caches(void);
 void generate_superscalar(rx_superscalar_program *prog, blake2_gen *gen);
 void ss_jit_compile(rx_superscalar_program *prog, const uint64_t *reciprocals);
 void ss_jit_free(rx_superscalar_program *prog);

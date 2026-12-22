@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
     rx_init_cache(cache, key, sizeof(key));
 
     rx_dataset *dataset = rx_alloc_dataset(1);
-    rx_init_dataset_cached(dataset, cache, 0, RX_DATASET_ITEMS, 8, 8);
+    rx_init_dataset(dataset, cache, 0, RX_DATASET_ITEMS, 8, 8);
 
     rx_vm *vm = rx_create_vm(RX_FLAG_JIT, cache, dataset);
     if (!vm) { printf("FAIL: cannot create VM\n"); return 1; }

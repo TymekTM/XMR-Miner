@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
     uint8_t seed[32];
     for (int i = 0; i < 32; i++) seed[i] = (uint8_t)(i * 37 + 13);
     rx_init_cache(cache, seed, 32);
-    rx_init_dataset_cached(dataset, cache, 0, RX_DATASET_ITEMS, 8, 8);
+    rx_init_dataset(dataset, cache, 0, RX_DATASET_ITEMS, 8, 8);
 
     struct { int mask; const char *name; } tests[] = {
         { 0, "FULL (reference)" },

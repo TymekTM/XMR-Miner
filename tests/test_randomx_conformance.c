@@ -300,8 +300,8 @@ int main(void) {
         rx_free_cache(cache);
         return 1;
     }
-    rx_init_dataset_cached(dataset, cache, 0,
-                           RX_DATASET_ITEMS + RX_DATASET_EXTRA_ITEMS, 8, 8);
+    rx_init_dataset(dataset, cache, 0,
+                    RX_DATASET_ITEMS + RX_DATASET_EXTRA_ITEMS, 8, 8);
     test_dataset_samples(cache, dataset);
 
     for (int version = 0; version < 2; ++version) {

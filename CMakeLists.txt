@@ -88,6 +88,8 @@ if(NOT WIN32)
     add_rx_target(test_blob tests/test_blob.c src/miner/blob.c)
     add_rx_target(test_json tests/test_json.c src/stratum/json.c)
     add_rx_target(test_config tests/test_config.c src/common/config.c)
+    add_executable(test_dataset_cache tests/test_dataset_cache.c src/crypto/randomx/dataset_cache.c src/common/log.c)
+    target_include_directories(test_dataset_cache PRIVATE src)
 
     add_test(NAME randomx_conformance COMMAND test_randomx_conformance)
     add_test(NAME multilane COMMAND test_multilane)
@@ -96,6 +98,9 @@ if(NOT WIN32)
     add_test(NAME blob_helpers COMMAND test_blob)
     add_test(NAME json_parser COMMAND test_json)
     add_test(NAME config_parser COMMAND test_config)
+    add_test(NAME dataset_cache COMMAND test_dataset_cache)
+    set_tests_properties(randomx_conformance multilane pool_lanes hash_vector
+        PROPERTIES ENVIRONMENT "RX_NO_DATASET_CACHE=1")
     return()
 endif()
 
@@ -294,6 +299,8 @@ target_sources(test_config PRIVATE src/common/config.c)
 add_executable(test_watchdog tests/test_watchdog.c src/miner/watchdog.c src/common/log.c)
 target_include_directories(test_watchdog PRIVATE src)
 target_link_libraries(test_watchdog shell32 user32)
+add_executable(test_dataset_cache tests/test_dataset_cache.c src/crypto/randomx/dataset_cache.c src/common/log.c)
+target_include_directories(test_dataset_cache PRIVATE src)
 add_bench_target(test_blob tests/test_blob.c "")
 target_sources(test_blob PRIVATE src/miner/blob.c src/crypto/keccak/keccak.c)
 add_bench_target(test_multilane tests/test_multilane.c "")
@@ -331,12 +338,18 @@ add_test(NAME config_parser
     COMMAND test_config)
 add_test(NAME watchdog_fsm
     COMMAND test_watchdog)
+add_test(NAME dataset_cache
+    COMMAND test_dataset_cache)
 add_test(NAME blob_helpers
     COMMAND test_blob)
 add_test(NAME multilane
     COMMAND test_multilane)
 add_test(NAME pool_lanes
     COMMAND test_pool_lanes)
+set_tests_properties(
+    randomx_conformance hash_vector jit_correctness jit_correctness2 jit_csim
+    pool_hash share_validate pool_pipeline multilane pool_lanes
+    PROPERTIES ENVIRONMENT "RX_NO_DATASET_CACHE=1")
 if(XMR_BUILD_UPSTREAM_BACKEND AND TARGET test_upstream_backend)
     add_test(NAME upstream_backend
         COMMAND test_upstream_backend)

@@ -16,7 +16,7 @@ int main(void) {
     rx_cache *cache = rx_alloc_cache(1);
     rx_init_cache(cache, key, sizeof(key) - 1);
     rx_dataset *ds = rx_alloc_dataset(1);
-    rx_init_dataset_cached(ds, cache, 0, RX_DATASET_ITEMS + RX_DATASET_EXTRA_ITEMS, 4, 4);
+    rx_init_dataset(ds, cache, 0, RX_DATASET_ITEMS + RX_DATASET_EXTRA_ITEMS, 4, 4);
     rx_vm *ref = rx_create_vm(RX_FLAG_JIT, cache, ds);
     int checks = 0, failures = 0;
 
