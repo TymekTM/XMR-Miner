@@ -402,6 +402,7 @@ typedef struct rx_vm {
     RX_ALIGNAS(16) uint64_t tempHash[8];
     RX_ALIGNAS(16) uint64_t fillState[8];
     uint32_t mxcsrState;
+    const volatile long *abort_flag;
 } rx_vm;
 
 typedef struct {

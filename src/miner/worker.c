@@ -74,6 +74,7 @@ void worker_run(worker_t *w) {
     /* multi-lane state: K hashes per thread through one interleaved JIT */
     rx_vm_group *grp = NULL;
     int grp_flags = -1;
+    long grp_dataset_gen = -1;
     pool_lane_state lane_state;
     memset(&lane_state, 0, sizeof(lane_state));
     if (w->lanes > POOL_MAX_LANES) w->lanes = POOL_MAX_LANES;
@@ -81,6 +82,12 @@ void worker_run(worker_t *w) {
     while (!w->should_stop) {
         miner_check_worker_pause(miner, w);
         if (w->should_stop) break;
+        if (grp && grp_dataset_gen != miner_get_dataset_gen(miner)) {
+            rx_destroy_vm_group(grp);
+            grp = NULL;
+            grp_dataset_gen = -1;
+            w->batch_active = 0;
+        }
         {
             rx_vm *refreshed = (rx_vm *)w->vm;
             if (refreshed != vm) {
@@ -255,14 +262,18 @@ job_ready:
         }
 
         int use_group = w->lanes > 1 && !(w->current_rx_flags & RX_FLAG_V2);
-        if (use_group && (!grp || grp_flags != w->current_rx_flags)) {
+        long cur_ds_gen = miner_get_dataset_gen(miner);
+        if (use_group && (!grp || grp_flags != w->current_rx_flags || grp_dataset_gen != cur_ds_gen)) {
             rx_destroy_vm_group(grp);
             grp = rx_create_vm_group(w->lanes, w->current_rx_flags,
                                      (rx_cache *)miner_get_cache(miner),
                                      (rx_dataset *)miner_get_dataset(miner));
             grp_flags = w->current_rx_flags;
+            grp_dataset_gen = cur_ds_gen;
             w->batch_active = 0;
-            if (!grp) {
+            if (grp) {
+                rx_vm_set_abort_flag(rx_vm_group_vm(grp, 0), miner_get_worker_abort_flag(miner, w));
+            } else {
                 LOG_WARN("[W%d] Multi-lane group unavailable, using single VM", w->id);
                 w->lanes = 1;
                 use_group = 0;
@@ -275,6 +286,10 @@ job_ready:
             int K = pool_lanes_hash_next(grp, &lane_state, &w->batch_active, blob,
                                          (size_t)blob_len, nonce_off, &nonce,
                                          w->nonce_stride, share_nonce, lane_hash);
+            if (miner_is_worker_paused(miner, w)) {
+                w->batch_active = 0;
+                continue;
+            }
             for (int l = 0; l < K; l++) {
                 if (share_meets_target(lane_hash[l], current_target, is_monero_proto))
                     worker_submit_lane_share(w, current_job_id, is_monero_proto, share_nonce[l],
@@ -287,6 +302,7 @@ job_ready:
         if (!vm) {
             int f = RX_FLAG_JIT | w->current_rx_flags | (!w->is_pcore ? RX_FLAG_CFROUND_GUARD : 0);
             vm = rx_create_vm(f, (rx_cache *)miner_get_cache(miner), (rx_dataset *)miner_get_dataset(miner));
+            if (vm) rx_vm_set_abort_flag(vm, miner_get_worker_abort_flag(miner, w));
             w->vm = vm;
             if (!vm) { Sleep(50); continue; }
         }
@@ -305,6 +321,10 @@ job_ready:
 
             uint8_t hash1[32], hash2[32];
             rx_calculate_hash_dual(vm, vm2, blob, (size_t)blob_len, blob2, (size_t)blob_len, hash1, hash2);
+            if (miner_is_worker_paused(miner, w)) {
+                w->batch_active = 0;
+                continue;
+            }
 
             int ok1 = share_meets_target(hash1, current_target, is_monero_proto);
             int ok2 = share_meets_target(hash2, current_target, is_monero_proto);
@@ -382,6 +402,10 @@ job_ready:
             uint32_t share_nonce = pool_pipeline_hash_next(
                 vm, blob, (size_t)blob_len, nonce_off, &nonce,
                 w->nonce_stride, hash);
+            if (miner_is_worker_paused(miner, w)) {
+                w->batch_active = 0;
+                continue;
+            }
             int ok = share_meets_target(hash, current_target, is_monero_proto);
 
             if (ok && is_monero_proto) {

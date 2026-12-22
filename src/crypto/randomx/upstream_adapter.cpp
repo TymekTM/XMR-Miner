@@ -160,6 +160,8 @@ extern "C" void rx_destroy_vm(rx_vm *vm) {
     delete vm;
 }
 
+extern "C" void rx_vm_set_abort_flag(rx_vm *, const volatile long *) {}
+
 extern "C" void rx_calculate_hash(rx_vm *vm, const void *input,
                                     size_t input_size, void *output) {
     randomx_calculate_hash(vm->impl, input, input_size, output);

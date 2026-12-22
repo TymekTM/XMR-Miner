@@ -40,6 +40,7 @@ void rx_init_dataset_item(rx_cache *cache, uint8_t *out, uint64_t item_number);
 
 rx_vm *rx_create_vm(int flags, rx_cache *cache, rx_dataset *dataset);
 void rx_destroy_vm(rx_vm *vm);
+void rx_vm_set_abort_flag(rx_vm *vm, const volatile long *flag);
 void rx_calculate_hash(rx_vm *vm, const void *input, size_t input_size, void *output);
 void rx_calculate_hash_dual(rx_vm *vm1, rx_vm *vm2,
     const void *input1, size_t input1_size,

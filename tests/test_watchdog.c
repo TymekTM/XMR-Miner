@@ -15,6 +15,12 @@ void miner_set_yield_state(miner_ctx_t *ctx, int yield_state, const char *reason
 void miner_update_yield_reason(miner_ctx_t *ctx, const char *reason) {
     (void)ctx; (void)reason;
 }
+int miner_is_dataset_released(miner_ctx_t *ctx) { (void)ctx; return 0; }
+int miner_release_dataset(miner_ctx_t *ctx, const char *reason) { (void)ctx; (void)reason; return 0; }
+int miner_restore_dataset(miner_ctx_t *ctx) { (void)ctx; return 0; }
+int miner_prefetch_dataset_if_trimmed(miner_ctx_t *ctx, uint64_t avail_ram_mb, uint64_t ram_pause_mb) {
+    (void)ctx; (void)avail_ram_mb; (void)ram_pause_mb; return 0;
+}
 
 static int checks = 0;
 static int failures = 0;
@@ -177,6 +183,52 @@ static void test_manual_and_timed_override(void) {
     CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 80000) == YIELD_STATE_FULL);
 }
 
+static void test_smart_dataset_memory(void) {
+    watchdog_config_t cfg;
+    watchdog_config_defaults(&cfg);
+    cfg.enabled = 1;
+    cfg.ram_pause_mb = 3072;
+    cfg.resume_delay_sec = 10;
+    cfg.idle_full_sec = 0;
+
+    /* 1. Fast release (5s) on blacklisted process / RAM pressure */
+    watchdog_fsm_t fsm;
+    watchdog_fsm_init(&fsm, YIELD_STATE_FULL);
+    watchdog_sample_t s = make_idle_sample();
+    snprintf(s.matched_proc, sizeof(s.matched_proc), "blender.exe");
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 10000) == YIELD_STATE_PAUSED);
+    CHECK(fsm.paused_since_ms == 10000);
+    CHECK(watchdog_should_release_dataset(&fsm, &cfg, &s, 14000) == 0);
+    CHECK(watchdog_should_release_dataset(&fsm, &cfg, &s, 15000) == 1);
+
+    /* Once released, should not request release again */
+    s.dataset_released = 1;
+    CHECK(watchdog_should_release_dataset(&fsm, &cfg, &s, 60000) == 0);
+
+    /* 2. Reload RAM headroom guard: blender exits, but only 4500 MB free (< 3072 + 2304 = 5376 MB) */
+    s.matched_proc[0] = '\0';
+    s.avail_ram_mb = 4500;
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 70000) == YIELD_STATE_PAUSED);
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 90000) == YIELD_STATE_PAUSED);
+
+    /* Free RAM rises to 6000 MB (>= 5376 MB): resumes after resume_delay_sec */
+    s.avail_ram_mb = 6000;
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 100000) == YIELD_STATE_PAUSED);
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 109000) == YIELD_STATE_PAUSED);
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 110000) == YIELD_STATE_FULL);
+    CHECK(fsm.paused_since_ms == 0);
+
+    /* 3. Standard idle-pause release (45s) with plenty of RAM (e.g. CPU spike) */
+    s = make_idle_sample();
+    s.ext_cpu_pct = 60.0;
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 200000) == YIELD_STATE_ECO);
+    CHECK(watchdog_fsm_step(&fsm, &cfg, &s, 200500) == YIELD_STATE_PAUSED);
+    CHECK(fsm.paused_since_ms == 200500);
+    CHECK(watchdog_should_release_dataset(&fsm, &cfg, &s, 210000) == 0);
+    CHECK(watchdog_should_release_dataset(&fsm, &cfg, &s, 245000) == 0);
+    CHECK(watchdog_should_release_dataset(&fsm, &cfg, &s, 245500) == 1);
+}
+
 int main(void) {
     printf("[TEST] watchdog auto-yield FSM\n");
     test_process_matching();
@@ -184,6 +236,7 @@ int main(void) {
     test_immediate_triggers();
     test_gpu_and_active_user();
     test_manual_and_timed_override();
+    test_smart_dataset_memory();
 
     printf("[TEST] %d checks, %d failures\n", checks, failures);
     printf("[TEST] %s\n", failures == 0 ? "PASS" : "FAIL");

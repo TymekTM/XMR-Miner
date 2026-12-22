@@ -87,6 +87,9 @@ struct miner_ctx {
     int efficiency;
     int eco_qos;
     volatile LONG pause_req;
+    volatile LONG mem_pause_req;
+    volatile LONG dataset_released;
+    volatile LONG dataset_gen;
     volatile LONG paused_count;
     volatile LONG yield_pause_p;
     volatile LONG yield_pause_e;
@@ -162,33 +165,70 @@ void miner_get_live_stats(miner_ctx_t *ctx, double *hashrate_out, double *watts_
     LeaveCriticalSection(&ctx->perf_lock);
 }
 
+static int worker_uses_p_gate(const miner_ctx_t *ctx, const worker_t *w) {
+    if (!ctx || !w) return 1;
+    if (ctx->has_ecores) return w->is_pcore ? 1 : 0;
+    return (w->id < (ctx->num_threads + 1) / 2) ? 1 : 0;
+}
+
+const volatile long *miner_get_worker_abort_flag(miner_ctx_t *ctx, void *worker_ptr) {
+    if (!ctx) return NULL;
+    worker_t *w = (worker_t *)worker_ptr;
+    return worker_uses_p_gate(ctx, w) ? &ctx->yield_pause_p : &ctx->yield_pause_e;
+}
+
+int miner_is_worker_paused(miner_ctx_t *ctx, void *worker_ptr) {
+    if (!ctx) return 0;
+    worker_t *w = (worker_t *)worker_ptr;
+    if (!ctx->running || (w && w->should_stop)) return 1;
+    if (InterlockedCompareExchange(&ctx->pause_req, 0, 0)) return 1;
+    if (InterlockedCompareExchange(&ctx->mem_pause_req, 0, 0)) return 1;
+    if (InterlockedCompareExchange(&ctx->dataset_released, 0, 0)) return 1;
+    int use_p_gate = worker_uses_p_gate(ctx, w);
+    return use_p_gate
+        ? (InterlockedCompareExchange(&ctx->yield_pause_p, 0, 0) != 0)
+        : (InterlockedCompareExchange(&ctx->yield_pause_e, 0, 0) != 0);
+}
+
+int miner_is_dataset_released(miner_ctx_t *ctx) {
+    if (!ctx) return 0;
+    return InterlockedCompareExchange(&ctx->dataset_released, 0, 0) != 0;
+}
+
+long miner_get_dataset_gen(miner_ctx_t *ctx) {
+    if (!ctx) return 0;
+    return (long)InterlockedCompareExchange(&ctx->dataset_gen, 0, 0);
+}
+
 void miner_check_worker_pause(miner_ctx_t *ctx, void *worker_ptr) {
     if (!ctx) return;
     worker_t *w = (worker_t *)worker_ptr;
     /* On hybrid CPUs, ECO parks P-cores and leaves E-cores running.
        On homogeneous CPUs without E-cores, ECO parks the first half of workers. */
-    int use_p_gate = 1;
-    if (w) {
-        if (ctx->has_ecores) use_p_gate = w->is_pcore ? 1 : 0;
-        else use_p_gate = (w->id < (ctx->num_threads + 1) / 2) ? 1 : 0;
-    }
+    int use_p_gate = worker_uses_p_gate(ctx, w);
     LONG sys_pause = InterlockedCompareExchange(&ctx->pause_req, 0, 0);
+    LONG mem_pause = InterlockedCompareExchange(&ctx->mem_pause_req, 0, 0);
+    LONG ds_rel    = InterlockedCompareExchange(&ctx->dataset_released, 0, 0);
     LONG yld_pause = use_p_gate
         ? InterlockedCompareExchange(&ctx->yield_pause_p, 0, 0)
         : InterlockedCompareExchange(&ctx->yield_pause_e, 0, 0);
-    if (!sys_pause && !yld_pause) return;
+    if (!sys_pause && !mem_pause && !ds_rel && !yld_pause) return;
 
     InterlockedIncrement(&ctx->paused_count);
     if (w) w->batch_active = 0; /* force fresh job on resume to prevent stale shares */
     HANDLE ev = use_p_gate ? ctx->resume_p_event : ctx->resume_e_event;
     while (ctx->running) {
         sys_pause = InterlockedCompareExchange(&ctx->pause_req, 0, 0);
+        mem_pause = InterlockedCompareExchange(&ctx->mem_pause_req, 0, 0);
+        ds_rel    = InterlockedCompareExchange(&ctx->dataset_released, 0, 0);
         yld_pause = use_p_gate
             ? InterlockedCompareExchange(&ctx->yield_pause_p, 0, 0)
             : InterlockedCompareExchange(&ctx->yield_pause_e, 0, 0);
-        if (!sys_pause && !yld_pause) break;
-        if (sys_pause) {
+        if (!sys_pause && !mem_pause && !ds_rel && !yld_pause) break;
+        if (sys_pause || mem_pause) {
             Sleep(5);
+        } else if (ds_rel) {
+            Sleep(50);
         } else if (ev) {
             WaitForSingleObject(ev, 250);
         } else {
@@ -196,6 +236,226 @@ void miner_check_worker_pause(miner_ctx_t *ctx, void *worker_ptr) {
         }
     }
     InterlockedDecrement(&ctx->paused_count);
+}
+
+typedef struct {
+    DWORD  cb;
+    DWORD  PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+} xmr_proc_mem_counters_t;
+
+typedef struct {
+    PVOID  VirtualAddress;
+    SIZE_T NumberOfBytes;
+} xmr_mem_range_entry_t;
+
+typedef BOOL (WINAPI *pfn_K32GetProcessMemoryInfo)(HANDLE, xmr_proc_mem_counters_t *, DWORD);
+typedef BOOL (WINAPI *pfn_PrefetchVirtualMemory)(HANDLE, ULONG_PTR, xmr_mem_range_entry_t *, ULONG);
+
+static uint64_t get_process_working_set_bytes(void) {
+    static pfn_K32GetProcessMemoryInfo pGetMem = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+        if (hK32) {
+            pGetMem = (pfn_K32GetProcessMemoryInfo)GetProcAddress(hK32, "K32GetProcessMemoryInfo");
+        }
+    }
+    if (!pGetMem) return 0;
+    xmr_proc_mem_counters_t pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = sizeof(pmc);
+    if (!pGetMem(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
+    return (uint64_t)pmc.WorkingSetSize;
+}
+
+static void attach_worker_vm_abort_flags(miner_ctx_t *ctx, int i) {
+    const volatile long *af = miner_get_worker_abort_flag(ctx, &ctx->workers[i]);
+    if (ctx->workers[i].vm) rx_vm_set_abort_flag((rx_vm *)ctx->workers[i].vm, af);
+    if (ctx->workers[i].vm2) rx_vm_set_abort_flag((rx_vm *)ctx->workers[i].vm2, af);
+}
+
+int miner_release_dataset(miner_ctx_t *ctx, const char *reason) {
+    if (!ctx || !ctx->running) return 0;
+    if (InterlockedCompareExchange(&ctx->dataset_released, 0, 0) != 0) return 0;
+    if (InterlockedCompareExchange(&ctx->pause_req, 0, 0) != 0) return 0;
+    if (InterlockedCompareExchange(&ctx->yield_state, 0, 0) != YIELD_STATE_PAUSED) return 0;
+
+    InterlockedExchange(&ctx->mem_pause_req, 1);
+    uint64_t t0 = GetTickCount64();
+    while (ctx->running &&
+           InterlockedCompareExchange(&ctx->yield_state, 0, 0) == YIELD_STATE_PAUSED &&
+           InterlockedCompareExchange(&ctx->pause_req, 0, 0) == 0 &&
+           InterlockedCompareExchange(&ctx->paused_count, 0, 0) < (LONG)ctx->num_threads) {
+        if (GetTickCount64() - t0 > 3000ULL) break;
+        Sleep(10);
+    }
+
+    int released = 0;
+    EnterCriticalSection(&ctx->cache_lock);
+    if (ctx->running &&
+        ctx->dataset &&
+        InterlockedCompareExchange(&ctx->dataset_released, 0, 0) == 0 &&
+        InterlockedCompareExchange(&ctx->yield_state, 0, 0) == YIELD_STATE_PAUSED &&
+        InterlockedCompareExchange(&ctx->pause_req, 0, 0) == 0 &&
+        InterlockedCompareExchange(&ctx->paused_count, 0, 0) >= (LONG)ctx->num_threads) {
+        for (int i = 0; i < ctx->num_threads; i++) {
+            ctx->workers[i].batch_active = 0;
+            if (ctx->workers[i].vm) {
+                rx_destroy_vm((rx_vm *)ctx->workers[i].vm);
+                ctx->workers[i].vm = NULL;
+            }
+            if (ctx->workers[i].vm2) {
+                rx_destroy_vm((rx_vm *)ctx->workers[i].vm2);
+                ctx->workers[i].vm2 = NULL;
+            }
+        }
+        rx_free_dataset(ctx->dataset);
+        ctx->dataset = NULL;
+        InterlockedIncrement(&ctx->dataset_gen);
+        InterlockedExchange(&ctx->dataset_released, 1);
+        released = 1;
+    }
+    LeaveCriticalSection(&ctx->cache_lock);
+    InterlockedExchange(&ctx->mem_pause_req, 0);
+
+    if (released) {
+        LOG_INFO("[MEMORY] Released 2080 MB RandomX dataset while PAUSED (%s)",
+                 (reason && reason[0]) ? reason : "idle pause");
+    }
+    return released;
+}
+
+int miner_restore_dataset(miner_ctx_t *ctx) {
+    if (!ctx || !ctx->running) return -1;
+    if (InterlockedCompareExchange(&ctx->dataset_released, 0, 0) == 0) return 0;
+    if (!ctx->cache) return -1;
+
+    InterlockedExchange(&ctx->mem_pause_req, 1);
+    uint64_t t0 = GetTickCount64();
+    while (ctx->running &&
+           InterlockedCompareExchange(&ctx->paused_count, 0, 0) < (LONG)ctx->num_threads) {
+        if (GetTickCount64() - t0 > 2000ULL) break;
+        Sleep(10);
+    }
+    if (!ctx->running) {
+        InterlockedExchange(&ctx->mem_pause_req, 0);
+        return -1;
+    }
+
+    LOG_INFO("[MEMORY] Reloading 2080 MB RandomX dataset for resume...");
+    rx_dataset *new_ds = rx_alloc_dataset(ctx->huge_pages ? 2 : 0);
+    if (!new_ds) {
+        LOG_WARN("[MEMORY] Failed to allocate dataset on resume - staying PAUSED");
+        InterlockedExchange(&ctx->mem_pause_req, 0);
+        return -1;
+    }
+
+    int init_threads = cpu_count_logical();
+    if (init_threads > 2) init_threads -= 2;
+    if (init_threads < 1) init_threads = 1;
+    rx_init_dataset_cached(new_ds, ctx->cache, 0,
+                           RX_DATASET_ITEMS + RX_DATASET_EXTRA_ITEMS,
+                           init_threads, ctx->physical_cores);
+
+    if (!ctx->running) {
+        rx_free_dataset(new_ds);
+        InterlockedExchange(&ctx->mem_pause_req, 0);
+        return -1;
+    }
+
+    EnterCriticalSection(&ctx->cache_lock);
+    ctx->dataset = new_ds;
+    for (int i = 0; i < ctx->num_threads; i++) {
+        int rx_flags = ctx->workers[i].current_rx_flags;
+        ctx->workers[i].batch_active = 0;
+        int need_single_vm = (ctx->workers[i].lanes <= 1) || ((rx_flags & RX_FLAG_V2) != 0);
+        if (need_single_vm) {
+            int f = RX_FLAG_JIT | rx_flags | (!ctx->workers[i].is_pcore ? RX_FLAG_CFROUND_GUARD : 0);
+            ctx->workers[i].vm = rx_create_vm(f, ctx->cache, ctx->dataset);
+            if (ctx->workers[i].use_dual) {
+                ctx->workers[i].vm2 = rx_create_vm(f, ctx->cache, ctx->dataset);
+            }
+            attach_worker_vm_abort_flags(ctx, i);
+        }
+    }
+    InterlockedIncrement(&ctx->dataset_gen);
+    InterlockedExchange(&ctx->dataset_released, 0);
+    LeaveCriticalSection(&ctx->cache_lock);
+    InterlockedExchange(&ctx->mem_pause_req, 0);
+
+    if (!InterlockedCompareExchange(&ctx->yield_pause_p, 0, 0) && ctx->resume_p_event) {
+        SetEvent(ctx->resume_p_event);
+    }
+    if (!InterlockedCompareExchange(&ctx->yield_pause_e, 0, 0) && ctx->resume_e_event) {
+        SetEvent(ctx->resume_e_event);
+    }
+
+    LOG_INFO("[MEMORY] RandomX dataset restored and VMs ready");
+    return 0;
+}
+
+int miner_prefetch_dataset_if_trimmed(miner_ctx_t *ctx, uint64_t avail_ram_mb, uint64_t ram_pause_mb) {
+    if (!ctx || !ctx->running || !ctx->dataset) return 0;
+    if (InterlockedCompareExchange(&ctx->dataset_released, 0, 0) != 0) return 0;
+
+    uint64_t ws_bytes = get_process_working_set_bytes();
+    const uint64_t ds_bytes = (uint64_t)(RX_DATASET_BASE_SIZE + RX_DATASET_EXTRA_SIZE);
+    const uint64_t trim_threshold = (ds_bytes * 3ULL) / 4ULL; /* < ~1560 MB means heavily paged out */
+    if (ws_bytes == 0 || ws_bytes >= trim_threshold) return 0;
+
+    uint64_t ws_mb = ws_bytes / (1024ULL * 1024ULL);
+    uint64_t missing_mb = (ds_bytes > ws_bytes) ? ((ds_bytes - ws_bytes) / (1024ULL * 1024ULL)) : 0;
+
+    /* If free RAM cannot absorb the paged-out dataset without falling below ram_pause_mb,
+       discard the paged-out dataset cleanly instead of thrashing pagefile.sys. */
+    if (ram_pause_mb > 0 && avail_ram_mb > 0 && avail_ram_mb < ram_pause_mb + missing_mb) {
+        LOG_INFO("[MEMORY] Dataset trimmed to %llu MB and free RAM (%llu MB) too low to page back in - releasing dataset",
+                 (unsigned long long)ws_mb, (unsigned long long)avail_ram_mb);
+        if (miner_release_dataset(ctx, "trimmed working set / low RAM")) {
+            return 1;
+        }
+    }
+
+    static pfn_PrefetchVirtualMemory pPrefetch = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+        if (hK32) {
+            pPrefetch = (pfn_PrefetchVirtualMemory)GetProcAddress(hK32, "PrefetchVirtualMemory");
+        }
+    }
+    if (!pPrefetch) return 0;
+
+    uint8_t *base = (uint8_t *)rx_get_dataset_memory(ctx->dataset);
+    if (!base) return 0;
+
+    LOG_INFO("[MEMORY] Working set trimmed (%llu MB / 2080 MB) - sequentially prefetching dataset...",
+             (unsigned long long)ws_mb);
+    uint64_t t0 = GetTickCount64();
+    const size_t chunk = 128u * 1024u * 1024u;
+    for (size_t off = 0; off < (size_t)ds_bytes; off += chunk) {
+        if (!ctx->running) return -1;
+        size_t len = ((size_t)ds_bytes - off > chunk) ? chunk : ((size_t)ds_bytes - off);
+        xmr_mem_range_entry_t entry;
+        entry.VirtualAddress = base + off;
+        entry.NumberOfBytes = len;
+        pPrefetch(GetCurrentProcess(), 1, &entry, 0);
+    }
+    uint64_t ws_after_mb = get_process_working_set_bytes() / (1024ULL * 1024ULL);
+    double dt = (double)(GetTickCount64() - t0) / 1000.0;
+    LOG_INFO("[MEMORY] Sequential dataset prefetch done (WS %llu MB -> %llu MB in %.2f s)",
+             (unsigned long long)ws_mb, (unsigned long long)ws_after_mb, dt);
+    return 0;
 }
 
 void miner_check_pause(miner_ctx_t *ctx) {
@@ -564,6 +824,7 @@ void miner_recreate_vms(miner_ctx_t *ctx, int rx_flags) {
             if (ctx->workers[i].use_dual) {
                 ctx->workers[i].vm2 = rx_create_vm(f, ctx->cache, ctx->dataset);
             }
+            attach_worker_vm_abort_flags(ctx, i);
         }
     }
     InterlockedExchange(&ctx->pause_req, 0);
@@ -718,6 +979,7 @@ int miner_start(miner_ctx_t *ctx, const uint8_t *initial_seed, int initial_seed_
         if (ctx->workers[i].use_dual) {
             ctx->workers[i].vm2 = rx_create_vm(base_flags, ctx->cache, ctx->dataset);
         }
+        attach_worker_vm_abort_flags(ctx, i);
         ctx->workers[i].stratum = ctx->stratum;
         ctx->workers[i].miner = ctx;
         ctx->workers[i].hashes = 0;
@@ -832,7 +1094,10 @@ void miner_stop(miner_ctx_t *ctx) {
     for (int i = 0; i < ctx->num_threads; i++) {
         ctx->workers[i].should_stop = 1;
     }
-    /* Wake any workers parked by Auto-Yield so shutdown finishes immediately */
+    /* Wake any workers parked by Auto-Yield or dataset release so shutdown finishes immediately */
+    InterlockedExchange(&ctx->pause_req, 0);
+    InterlockedExchange(&ctx->mem_pause_req, 0);
+    InterlockedExchange(&ctx->dataset_released, 0);
     InterlockedExchange(&ctx->yield_pause_p, 0);
     InterlockedExchange(&ctx->yield_pause_e, 0);
     if (ctx->resume_p_event) SetEvent(ctx->resume_p_event);

@@ -37,6 +37,7 @@ typedef struct {
     uint32_t user_idle_sec;    /* Seconds since last mouse/keyboard input */
     uint64_t avail_ram_mb;     /* Available physical RAM in MB */
     int      on_battery;       /* 1 if running on battery */
+    int      dataset_released; /* 1 if 2 GB RandomX dataset is currently released */
     char     matched_proc[64]; /* Blacklisted process name if running, else "" */
 } watchdog_sample_t;
 
@@ -47,6 +48,7 @@ typedef struct {
     int              pause_hits;        /* consecutive samples triggering PAUSED */
     int              eco_hits;          /* consecutive samples triggering ECO */
     uint64_t         quiet_since_ms;    /* timestamp when higher state became eligible */
+    uint64_t         paused_since_ms;   /* timestamp when PAUSED state began */
     char             reason[64];
 } watchdog_fsm_t;
 
@@ -59,6 +61,10 @@ yield_state_t watchdog_fsm_step(watchdog_fsm_t *fsm,
                                 const watchdog_config_t *cfg,
                                 const watchdog_sample_t *sample,
                                 uint64_t now_ms);
+int watchdog_should_release_dataset(const watchdog_fsm_t *fsm,
+                                    const watchdog_config_t *cfg,
+                                    const watchdog_sample_t *sample,
+                                    uint64_t now_ms);
 int watchdog_match_process_list(const char *proc_name, const char *csv_list);
 const char *yield_state_str(yield_state_t state);
 

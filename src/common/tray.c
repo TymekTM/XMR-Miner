@@ -202,10 +202,13 @@ static void tray_update_icon_and_tip(tray_ctx_t *t) {
     else if (st == YIELD_STATE_PAUSED) target_icon = t->icon_paused;
 
     wchar_t tip[128];
+    int ram_freed = (t->miner && miner_is_dataset_released(t->miner)) ? 1 : 0;
     if (st == YIELD_STATE_PAUSED) {
         wchar_t rw[64];
         MultiByteToWideChar(CP_UTF8, 0, reason[0] ? reason : "paused", -1, rw, 64);
-        _snwprintf(tip, 128, L"XMR-Miner [PAUSED] %s", rw);
+        _snwprintf(tip, 128, ram_freed ? L"XMR-Miner [PAUSED|RAM freed] %s" : L"XMR-Miner [PAUSED] %s", rw);
+    } else if (ram_freed) {
+        _snwprintf(tip, 128, L"XMR-Miner [%S] loading dataset...", yield_state_str(st));
     } else if (watts > 0.5) {
         _snwprintf(tip, 128, L"XMR-Miner [%S] %.0f H/s | %.1f W (%.1f H/W)",
                    yield_state_str(st), hr, watts, hr / watts);
@@ -258,10 +261,13 @@ static void tray_show_menu(tray_ctx_t *t) {
     if (t->miner) miner_get_live_stats(t->miner, &hr, &watts);
 
     wchar_t status_line[128];
+    int ram_freed = (t->miner && miner_is_dataset_released(t->miner)) ? 1 : 0;
     if (st == YIELD_STATE_PAUSED) {
         wchar_t rw[64];
         MultiByteToWideChar(CP_UTF8, 0, reason[0] ? reason : "paused", -1, rw, 64);
-        _snwprintf(status_line, 128, L"Status: PAUSED (%s)", rw);
+        _snwprintf(status_line, 128, ram_freed ? L"Status: PAUSED (%s) [RAM freed]" : L"Status: PAUSED (%s)", rw);
+    } else if (ram_freed) {
+        _snwprintf(status_line, 128, L"Status: %S  |  loading dataset...", yield_state_str(st));
     } else if (watts > 0.5) {
         _snwprintf(status_line, 128, L"Status: %S  |  %.0f H/s  |  %.1f W (%.1f H/W)",
                    yield_state_str(st), hr, watts, hr / watts);

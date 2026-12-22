@@ -797,8 +797,16 @@ void rx_calculate_hash_next(rx_vm *vm, const void *next_input, size_t next_input
     uint32_t saved_mxcsr = _mm_getcsr();
     rx_reset_float_state();
     for (int chain = 0; chain < RX_PROGRAM_COUNT - 1; chain++) {
+        if (vm->abort_flag && *vm->abort_flag) {
+            _mm_setcsr(saved_mxcsr);
+            return;
+        }
         rx_vm_run(vm, vm->tempHash);
         rx_blake2b_regfile(vm->tempHash, &vm->reg);
+    }
+    if (vm->abort_flag && *vm->abort_flag) {
+        _mm_setcsr(saved_mxcsr);
+        return;
     }
     rx_vm_run(vm, vm->tempHash);
     rx_blake2b_blob(vm->tempHash, next_input, next_input_size);
@@ -952,6 +960,10 @@ void rx_destroy_vm(rx_vm *vm) {
     free(vm);
 }
 
+void rx_vm_set_abort_flag(rx_vm *vm, const volatile long *flag) {
+    if (vm) vm->abort_flag = flag;
+}
+
 void rx_vm_run_dual(rx_vm *vm1, rx_vm *vm2, void *seed1, void *seed2, uint32_t iterations) {
     rx_fill_aes4rx4(seed1, vm1->flagV2 ? sizeof(rx_program) : RX_PROGRAM_V1_BYTES, &vm1->program);
     rx_fill_aes4rx4(seed2, vm2->flagV2 ? sizeof(rx_program) : RX_PROGRAM_V1_BYTES, &vm2->program);
@@ -1027,12 +1039,20 @@ void rx_calculate_hash_dual(rx_vm *vm1, rx_vm *vm2, const void *input1, size_t i
     rx_reset_float_state();
     
     for (int chain = 0; chain < RX_PROGRAM_COUNT - 1; chain++) {
+        if ((vm1->abort_flag && *vm1->abort_flag) || (vm2->abort_flag && *vm2->abort_flag)) {
+            _mm_setcsr(saved_mxcsr);
+            return;
+        }
         rx_vm_run_dual(vm1, vm2, vm1->tempHash, vm2->tempHash, RX_PROGRAM_ITERATIONS);
 
         rx_blake2b_regfile(vm1->tempHash, &vm1->reg);
         rx_blake2b_regfile(vm2->tempHash, &vm2->reg);
     }
-    
+
+    if ((vm1->abort_flag && *vm1->abort_flag) || (vm2->abort_flag && *vm2->abort_flag)) {
+        _mm_setcsr(saved_mxcsr);
+        return;
+    }
     rx_vm_run_dual(vm1, vm2, vm1->tempHash, vm2->tempHash, RX_PROGRAM_ITERATIONS);
     
     rx_vm_get_final_result(vm1, output1);
@@ -1160,11 +1180,14 @@ static void group_run(rx_vm_group *g) {
 
 static void group_run_chains(rx_vm_group *g) {
     for (int l = 0; l < g->lanes; l++) g->vm[l]->mxcsrState = RX_MXCSR_DEFAULT;
+    const volatile long *af = g->vm[0]->abort_flag;
     for (int chain = 0; chain < RX_PROGRAM_COUNT - 1; chain++) {
+        if (af && *af) return;
         group_run(g);
         for (int l = 0; l < g->lanes; l++)
             rx_blake2b_regfile(g->vm[l]->tempHash, &g->vm[l]->reg);
     }
+    if (af && *af) return;
     group_run(g);
 }
 

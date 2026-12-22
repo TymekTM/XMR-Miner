@@ -85,10 +85,39 @@ void watchdog_fsm_init(watchdog_fsm_t *fsm, yield_state_t initial_state) {
     snprintf(fsm->reason, sizeof(fsm->reason), "init");
 }
 
-yield_state_t watchdog_fsm_step(watchdog_fsm_t *fsm,
-                                const watchdog_config_t *cfg,
-                                const watchdog_sample_t *sample,
-                                uint64_t now_ms) {
+#define WATCHDOG_DATASET_RELEASE_FAST_MS    5000ULL
+#define WATCHDOG_DATASET_RELEASE_IDLE_MS   45000ULL
+#define WATCHDOG_DATASET_FAST_RAM_MARGIN    2048ULL
+#define WATCHDOG_DATASET_RELOAD_HEADROOM    2304ULL
+
+int watchdog_should_release_dataset(const watchdog_fsm_t *fsm,
+                                    const watchdog_config_t *cfg,
+                                    const watchdog_sample_t *sample,
+                                    uint64_t now_ms) {
+    if (!fsm || !cfg || !sample) return 0;
+    if (fsm->state != YIELD_STATE_PAUSED) return 0;
+    if (sample->dataset_released) return 0;
+    if (fsm->paused_since_ms == 0 || now_ms < fsm->paused_since_ms) return 0;
+
+    uint64_t paused_ms = now_ms - fsm->paused_since_ms;
+    int pressure = 0;
+    if (cfg->ram_pause_mb > 0 && sample->avail_ram_mb > 0 &&
+        sample->avail_ram_mb < (uint64_t)cfg->ram_pause_mb + WATCHDOG_DATASET_FAST_RAM_MARGIN) {
+        pressure = 1;
+    }
+    if (sample->matched_proc[0] != '\0' || sample->fullscreen) {
+        pressure = 1;
+    }
+
+    if (pressure && paused_ms >= WATCHDOG_DATASET_RELEASE_FAST_MS) return 1;
+    if (paused_ms >= WATCHDOG_DATASET_RELEASE_IDLE_MS) return 1;
+    return 0;
+}
+
+static yield_state_t watchdog_fsm_step_inner(watchdog_fsm_t *fsm,
+                                             const watchdog_config_t *cfg,
+                                             const watchdog_sample_t *sample,
+                                             uint64_t now_ms) {
     if (!fsm || !cfg || !sample) return YIELD_STATE_FULL;
 
     /* Handle timed or manual override first */
@@ -188,7 +217,9 @@ yield_state_t watchdog_fsm_step(watchdog_fsm_t *fsm,
     fsm->pause_hits = 0;
 
     /* Hysteresis band for stepping UP out of PAUSED:
-       require CPU < 70% of pause threshold and GPU < 70% of GPU threshold. */
+       require CPU < 70% of pause threshold and GPU < 70% of GPU threshold.
+       When the 2 GB dataset was released while paused, also require free RAM
+       headroom (ram_pause_mb + 2304 MB) so reloading will not thrash pagefile.sys. */
     int pause_cleared = 1;
     if (fsm->state == YIELD_STATE_PAUSED) {
         double cpu_clear = cfg->cpu_pause_pct > 0 ? cfg->cpu_pause_pct * 0.70 : 100.0;
@@ -196,6 +227,15 @@ yield_state_t watchdog_fsm_step(watchdog_fsm_t *fsm,
         if (sample->ext_cpu_pct >= cpu_clear ||
             (sample->gpu_pct >= 0.0 && sample->gpu_pct >= gpu_clear)) {
             pause_cleared = 0;
+        }
+        if (cfg->ram_pause_mb > 0 && sample->dataset_released && sample->avail_ram_mb > 0) {
+            uint64_t reload_min_mb = (uint64_t)cfg->ram_pause_mb + WATCHDOG_DATASET_RELOAD_HEADROOM;
+            if (sample->avail_ram_mb < reload_min_mb) {
+                pause_cleared = 0;
+                snprintf(fsm->reason, sizeof(fsm->reason), "RAM %lluMB < %lluMB",
+                         (unsigned long long)sample->avail_ram_mb,
+                         (unsigned long long)reload_min_mb);
+            }
         }
     }
 
@@ -261,6 +301,24 @@ yield_state_t watchdog_fsm_step(watchdog_fsm_t *fsm,
 
     snprintf(fsm->reason, sizeof(fsm->reason), "idle");
     return fsm->state;
+}
+
+yield_state_t watchdog_fsm_step(watchdog_fsm_t *fsm,
+                                const watchdog_config_t *cfg,
+                                const watchdog_sample_t *sample,
+                                uint64_t now_ms) {
+    yield_state_t prev = fsm ? fsm->state : YIELD_STATE_FULL;
+    yield_state_t next = watchdog_fsm_step_inner(fsm, cfg, sample, now_ms);
+    if (fsm) {
+        if (next == YIELD_STATE_PAUSED) {
+            if (prev != YIELD_STATE_PAUSED || fsm->paused_since_ms == 0) {
+                fsm->paused_since_ms = now_ms;
+            }
+        } else {
+            fsm->paused_since_ms = 0;
+        }
+    }
+    return next;
 }
 
 #ifdef _WIN32
@@ -390,6 +448,7 @@ struct watchdog_ctx {
     watchdog_sample_t last_sample;
     CRITICAL_SECTION  lock;
     HANDLE            stop_event;
+    HANDLE            wake_event;
     HANDLE            thread;
     volatile int      running;
     gpu_pdh_t         gpu;
@@ -452,13 +511,15 @@ static DWORD WINAPI watchdog_thread_entry(LPVOID arg) {
     if (wd->cfg.pause_gpu_pct > 0) gpu_pdh_sample(&wd->gpu);
 
     while (wd->running) {
-        if (WaitForSingleObject(wd->stop_event, 500) == WAIT_OBJECT_0) break;
-        if (!wd->running) break;
+        HANDLE waits[2] = { wd->stop_event, wd->wake_event };
+        DWORD wr = WaitForMultipleObjects(wd->wake_event ? 2 : 1, waits, FALSE, 500);
+        if (wr == WAIT_OBJECT_0 || !wd->running) break;
 
         watchdog_sample_t s;
         memset(&s, 0, sizeof(s));
         s.ext_cpu_pct = sample_external_cpu(wd);
         s.gpu_pct = (wd->cfg.pause_gpu_pct > 0) ? gpu_pdh_sample(&wd->gpu) : -1.0;
+        s.dataset_released = wd->miner ? miner_is_dataset_released(wd->miner) : 0;
 
         /* Exclusive D3D fullscreen game detection (do not trigger on QUNS_BUSY,
            which Windows 11 sets for Focus Assist / maximized borderless desktop apps;
@@ -501,25 +562,75 @@ static DWORD WINAPI watchdog_thread_entry(LPVOID arg) {
 
         uint64_t now_ms = GetTickCount64();
         yield_state_t prev_state, next_state;
+        watchdog_fsm_t fsm_snap;
         char reason_copy[64];
 
         EnterCriticalSection(&wd->lock);
         wd->last_sample = s;
         prev_state = wd->fsm.state;
         next_state = watchdog_fsm_step(&wd->fsm, &wd->cfg, &s, now_ms);
+        fsm_snap = wd->fsm;
         snprintf(reason_copy, sizeof(reason_copy), "%s", wd->fsm.reason);
         LeaveCriticalSection(&wd->lock);
+
+        int ds_released = wd->miner ? miner_is_dataset_released(wd->miner) : 0;
 
         if (next_state != prev_state) {
             LOG_INFO("[YIELD] %s -> %s (%s | extCPU=%.1f%% GPU=%.0f%% idle=%us RAM=%lluMB)",
                      yield_state_str(prev_state), yield_state_str(next_state), reason_copy,
                      s.ext_cpu_pct, s.gpu_pct >= 0.0 ? s.gpu_pct : 0.0,
                      s.user_idle_sec, (unsigned long long)s.avail_ram_mb);
-            if (wd->miner) {
+        }
+
+        if (wd->miner) {
+            if (next_state != YIELD_STATE_PAUSED && ds_released) {
+                /* Dataset was freed while paused: reload sequentially before waking workers */
+                miner_update_yield_reason(wd->miner, "loading dataset...");
+                if (miner_restore_dataset(wd->miner) == 0 && wd->running) {
+                    EnterCriticalSection(&wd->lock);
+                    yield_state_t cur_st = wd->fsm.state;
+                    char cur_reason[64];
+                    snprintf(cur_reason, sizeof(cur_reason), "%s", wd->fsm.reason);
+                    LeaveCriticalSection(&wd->lock);
+                    miner_set_yield_state(wd->miner, (int)cur_st, cur_reason);
+                } else if (wd->running) {
+                    EnterCriticalSection(&wd->lock);
+                    wd->fsm.state = YIELD_STATE_PAUSED;
+                    wd->fsm.quiet_since_ms = 0;
+                    if (wd->fsm.paused_since_ms == 0) wd->fsm.paused_since_ms = GetTickCount64();
+                    snprintf(wd->fsm.reason, sizeof(wd->fsm.reason), "dataset alloc failed");
+                    LeaveCriticalSection(&wd->lock);
+                    miner_set_yield_state(wd->miner, (int)YIELD_STATE_PAUSED, "dataset alloc failed");
+                }
+            } else if (prev_state == YIELD_STATE_PAUSED && next_state != YIELD_STATE_PAUSED) {
+                /* Dataset still allocated: if Windows trimmed its working set while paused,
+                   sequentially prefetch it before waking workers (or release if RAM is too tight). */
+                int pr = miner_prefetch_dataset_if_trimmed(wd->miner, s.avail_ram_mb,
+                                                           (uint64_t)wd->cfg.ram_pause_mb);
+                if (pr == 1) {
+                    EnterCriticalSection(&wd->lock);
+                    wd->fsm.state = YIELD_STATE_PAUSED;
+                    wd->fsm.quiet_since_ms = 0;
+                    if (wd->fsm.paused_since_ms == 0) wd->fsm.paused_since_ms = GetTickCount64();
+                    snprintf(wd->fsm.reason, sizeof(wd->fsm.reason), "RAM %lluMB (dataset freed)",
+                             (unsigned long long)s.avail_ram_mb);
+                    LeaveCriticalSection(&wd->lock);
+                    miner_set_yield_state(wd->miner, (int)YIELD_STATE_PAUSED, "low RAM (dataset freed)");
+                } else if (pr == 0 && wd->running) {
+                    miner_set_yield_state(wd->miner, (int)next_state, reason_copy);
+                }
+            } else if (next_state != prev_state) {
                 miner_set_yield_state(wd->miner, (int)next_state, reason_copy);
+            } else {
+                miner_update_yield_reason(wd->miner, reason_copy);
             }
-        } else if (wd->miner) {
-            miner_update_yield_reason(wd->miner, reason_copy);
+
+            /* Smart memory cleanup: while sustained in PAUSED, free the 2 GB dataset back to Windows
+               so it never gets swapped to pagefile.sys and heavy desktop apps get full physical RAM. */
+            if (next_state == YIELD_STATE_PAUSED && !ds_released &&
+                watchdog_should_release_dataset(&fsm_snap, &wd->cfg, &s, now_ms)) {
+                miner_release_dataset(wd->miner, reason_copy);
+            }
         }
     }
     return 0;
@@ -551,6 +662,7 @@ watchdog_ctx_t *watchdog_create(const watchdog_config_t *cfg, miner_ctx_t *miner
     }
     InitializeCriticalSection(&wd->lock);
     wd->stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    wd->wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (wd->cfg.pause_gpu_pct > 0) {
         gpu_pdh_init(&wd->gpu);
     }
@@ -583,7 +695,7 @@ void watchdog_stop(watchdog_ctx_t *wd) {
     wd->running = 0;
     if (wd->stop_event) SetEvent(wd->stop_event);
     if (wd->thread) {
-        WaitForSingleObject(wd->thread, 3000);
+        WaitForSingleObject(wd->thread, 15000);
         CloseHandle(wd->thread);
         wd->thread = NULL;
     }
@@ -594,6 +706,7 @@ void watchdog_destroy(watchdog_ctx_t *wd) {
     watchdog_stop(wd);
     gpu_pdh_destroy(&wd->gpu);
     if (wd->stop_event) CloseHandle(wd->stop_event);
+    if (wd->wake_event) CloseHandle(wd->wake_event);
     DeleteCriticalSection(&wd->lock);
     free(wd);
 }
@@ -620,6 +733,7 @@ void watchdog_set_override(watchdog_ctx_t *wd, yield_override_t mode, uint32_t d
     if (wd->miner) {
         miner_set_yield_state(wd->miner, (int)next_state, reason);
     }
+    if (wd->wake_event) SetEvent(wd->wake_event);
 }
 
 yield_override_t watchdog_get_override(watchdog_ctx_t *wd, uint32_t *remaining_sec_out) {
